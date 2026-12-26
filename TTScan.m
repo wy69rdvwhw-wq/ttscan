@@ -55,6 +55,53 @@ static void stub(NSString *className, NSString *selName, BOOL isClassMethod) {
     [hooked addObject:name];
 }
 
+static NSCountedSet<NSString *> *paths; // request paths seen since the last clear
+static NSUInteger netHooks;
+
+// Path only (no query), so no tokens or device IDs end up in the report.
+static NSString *pathOf(id task) {
+    SEL requestSel = NSSelectorFromString(@"request");
+    if (![task respondsToSelector:requestSel]) return nil;
+    id request = ((id (*)(id, SEL))[task methodForSelector:requestSel])(task, requestSel);
+    if (![request respondsToSelector:@selector(URL)]) return nil;
+    return [(NSURLRequest *)request URL].path;
+}
+
+// TikTok sends requests through its own TTHttpTask classes, not NSURLSession.
+static void hookNetwork(void) {
+    paths = [NSCountedSet set];
+    Class base = NSClassFromString(@"TTHttpTask");
+    if (!base) return;
+    SEL resume = NSSelectorFromString(@"resume");
+    unsigned int total = 0;
+    Class *classes = objc_copyClassList(&total);
+    for (unsigned int i = 0; i < total; i++) {
+        Class c = classes[i];
+        while (c && c != base) c = class_getSuperclass(c);
+        if (!c) continue;
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(classes[i], &count);
+        for (unsigned int j = 0; j < count; j++) {
+            if (!sel_isEqual(method_getName(methods[j]), resume)) continue;
+            void (*original)(id, SEL) = (void (*)(id, SEL))method_getImplementation(methods[j]);
+            method_setImplementation(methods[j], imp_implementationWithBlock(^(id task) {
+                NSString *path = pathOf(task);
+                if (path) {
+                    @synchronized (paths) { [paths addObject:path]; }
+                    if (hiding() && [path containsString:@"aweme/stats"]) {
+                        noteBlocked(@"network aweme/stats");
+                        return; // never sent
+                    }
+                }
+                original(task, resume);
+            }));
+            netHooks++;
+        }
+        free(methods);
+    }
+    free(classes);
+}
+
 static void installHooks(void) {
     hooked = [NSMutableArray array];
     missing = [NSMutableArray array];
@@ -85,6 +132,13 @@ static void showReport(void) {
         [text appendFormat:@"\n%lux %@", (unsigned long)[hits countForObject:name], name];
     }
     for (NSString *name in missing) [text appendFormat:@"\nMISSING %@", name];
+    [text appendFormat:@"\n%lux network aweme/stats\nNetwork hooks: %lu\n",
+        (unsigned long)[hits countForObject:@"network aweme/stats"], (unsigned long)netHooks];
+    @synchronized (paths) {
+        for (NSString *path in paths) {
+            [text appendFormat:@"\n%lux %@", (unsigned long)[paths countForObject:path], path];
+        }
+    }
 
     overlay = [[UIWindow alloc] initWithWindowScene:scene];
     overlay.windowLevel = UIWindowLevelAlert + 1;
@@ -96,6 +150,12 @@ static void showReport(void) {
     [alert addAction:[UIAlertAction actionWithTitle:@"Copy" style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *a) {
             UIPasteboard.generalPasteboard.string = text;
+            overlay.hidden = YES;
+            overlay = nil;
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Clear log" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *a) {
+            @synchronized (paths) { [paths removeAllObjects]; }
             overlay.hidden = YES;
             overlay = nil;
         }]];
@@ -147,6 +207,7 @@ static void addButton(void) {
 __attribute__((constructor)) static void start(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         installHooks();
+        hookNetwork();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
                        dispatch_get_main_queue(), ^{ addButton(); });
     });
