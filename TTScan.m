@@ -1,37 +1,68 @@
-// Step 1: list TikTok methods that could be the "story viewed" call.
-// It changes nothing in the app. It reads names, saves them, and offers to copy them.
+// Step 2: stop TikTok from reporting that you viewed a story or highlight.
+// Tap the button to turn hiding on or off. Hold it for details.
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-#include <string.h>
-#include <strings.h>
 
-static UIWindow *overlay; // our own window, so TikTok's screens can't block the popup
+static UIWindow *buttonWindow, *overlay;
+static UIButton *button;
+static NSMutableArray<NSString *> *hooked, *missing;
+static NSCountedSet<NSString *> *hits;
+static NSUInteger blocked;
+static NSString *const offKey = @"ttghost_off"; // hiding is on unless this is set
 
-static BOOL has(const char *s, const char *word) {
-    return strcasestr(s, word) != NULL;
+static BOOL hiding(void) {
+    return ![NSUserDefaults.standardUserDefaults boolForKey:offKey];
 }
 
-static BOOL interesting(const char *cls, const char *sel) {
-    BOOL story = has(cls, "story") || has(sel, "story");
-    BOOL seen = has(sel, "view") || has(sel, "read") || has(sel, "seen") ||
-                has(sel, "report") || has(sel, "consum");
-    // UI noise such as viewDidLoad, initWithView..., thread helpers
-    BOOL noise = has(sel, "viewDid") || has(sel, "viewWill") || has(sel, "subview") ||
-                 has(sel, "thread") || has(sel, "collectionView") || has(sel, "tableView");
-    if (noise) return NO;
-    if (story && seen) return YES;
-    return has(sel, "reportPlay") || has(sel, "reportView") || has(sel, "markRead") ||
-           has(sel, "markAsRead") || has(sel, "awemeStats");
-}
-
-static void collect(Class target, const char *name, char sign, NSMutableString *out) {
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(target, &count);
-    for (unsigned int i = 0; i < count; i++) {
-        const char *sel = sel_getName(method_getName(methods[i]));
-        if (interesting(name, sel)) [out appendFormat:@"%c[%s %s]\n", sign, name, sel];
+static void refreshButton(void) {
+    if (!hiding()) {
+        button.backgroundColor = UIColor.systemGrayColor;
+        [button setTitle:@"OFF" forState:UIControlStateNormal];
+        return;
     }
-    free(methods);
+    button.backgroundColor = missing.count ? UIColor.systemOrangeColor : UIColor.systemGreenColor;
+    [button setTitle:[NSString stringWithFormat:@"👻 %lu", (unsigned long)blocked]
+            forState:UIControlStateNormal];
+}
+
+static void noteBlocked(NSString *name) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        blocked++;
+        [hits addObject:name];
+        refreshButton();
+    });
+}
+
+// While hiding is on, count the call and drop it. While off, run TikTok's original.
+static void stub(NSString *className, NSString *selName, BOOL isClassMethod) {
+    NSString *name = [NSString stringWithFormat:@"%@ %@", className, selName];
+    Class cls = NSClassFromString(className);
+    SEL sel = NSSelectorFromString(selName);
+    Method m = isClassMethod ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+    if (!m) {
+        [missing addObject:name];
+        return;
+    }
+    // these methods take up to 4 pointer or integer arguments, passed through untouched
+    typedef void *(*Original)(id, SEL, void *, void *, void *, void *);
+    Original original = (Original)method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(
+        ^void *(id me, void *a, void *b, void *c, void *d) {
+            if (!hiding()) return original(me, sel, a, b, c, d);
+            noteBlocked(name);
+            return NULL;
+        }));
+    [hooked addObject:name];
+}
+
+static void installHooks(void) {
+    hooked = [NSMutableArray array];
+    missing = [NSMutableArray array];
+    hits = [NSCountedSet set];
+    stub(@"TTKStoryNetworkService", @"reportStoryViewedWithStoryID:uid:completion:", YES);
+    stub(@"TTKStoryNetworkService", @"reportStoryViewedWithStoryID:uid:unlocked:completion:", YES);
+    stub(@"TTKStoryNetworkService", @"reportViewHighlightCollectionWithCollectionID:completion:", YES);
+    stub(@"TTKStoryManager", @"_reportStoryRead:authorID:unlocked:retryCnt:", NO);
 }
 
 static UIWindowScene *activeScene(void) {
@@ -44,55 +75,46 @@ static UIWindowScene *activeScene(void) {
     return nil;
 }
 
-static void popup(NSString *message, NSString *copyText) {
+static void showReport(void) {
     UIWindowScene *scene = activeScene();
-    if (!scene) { // app not ready yet, try again shortly
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
-                       dispatch_get_main_queue(), ^{ popup(message, copyText); });
-        return;
+    if (!scene) return;
+
+    NSMutableString *text = [NSMutableString stringWithFormat:@"Hooked %lu, missing %lu\n",
+        (unsigned long)hooked.count, (unsigned long)missing.count];
+    for (NSString *name in hooked) {
+        [text appendFormat:@"\n%lux %@", (unsigned long)[hits countForObject:name], name];
     }
+    for (NSString *name in missing) [text appendFormat:@"\nMISSING %@", name];
+
     overlay = [[UIWindow alloc] initWithWindowScene:scene];
     overlay.windowLevel = UIWindowLevelAlert + 1;
     overlay.rootViewController = [UIViewController new];
     overlay.hidden = NO;
 
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"TTScan"
-        message:message preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Copy list" style:UIAlertActionStyleDefault
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Ghost views"
+        message:text preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Copy" style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *a) {
-            UIPasteboard.generalPasteboard.string = copyText;
+            UIPasteboard.generalPasteboard.string = text;
+            overlay.hidden = YES;
+            overlay = nil;
+        }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel
+        handler:^(UIAlertAction *a) {
             overlay.hidden = YES;
             overlay = nil;
         }]];
     [overlay.rootViewController presentViewController:alert animated:YES completion:nil];
 }
 
-static void scan(void) {
-    NSMutableString *out = [NSMutableString string];
-    const char *bundle = NSBundle.mainBundle.bundlePath.lastPathComponent.UTF8String;
-    unsigned int total = 0, found = 0;
-    Class *classes = objc_copyClassList(&total);
-    for (unsigned int i = 0; i < total; i++) {
-        const char *image = class_getImageName(classes[i]);
-        if (!image || !strstr(image, bundle)) continue; // only TikTok's own code
-        found++;
-        const char *name = class_getName(classes[i]);
-        collect(classes[i], name, '-', out);
-        collect(object_getClass(classes[i]), name, '+', out);
-    }
-    free(classes);
-
-    NSURL *dir = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory
-                                                     inDomains:NSUserDomainMask].firstObject;
-    [out writeToURL:[dir URLByAppendingPathComponent:@"ttscan.txt"]
-         atomically:YES encoding:NSUTF8StringEncoding error:nil];
-
-    NSUInteger lines = [out componentsSeparatedByString:@"\n"].count - 1;
-    popup([NSString stringWithFormat:@"Checked %u classes, found %lu methods.",
-           found, (unsigned long)lines], out);
+@interface TTGhostTarget : NSObject
+@end
+@implementation TTGhostTarget
+- (void)held:(UILongPressGestureRecognizer *)press {
+    if (press.state == UIGestureRecognizerStateBegan) showReport();
 }
-
-static UIWindow *buttonWindow; // only as big as the button, so TikTok stays usable
+@end
+static TTGhostTarget *target;
 
 static void addButton(void) {
     UIWindowScene *scene = activeScene();
@@ -106,21 +128,26 @@ static void addButton(void) {
     buttonWindow.windowLevel = UIWindowLevelAlert;
     buttonWindow.rootViewController = [UIViewController new];
 
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.frame = CGRectMake(0, 0, 60, 60);
-    button.backgroundColor = UIColor.systemRedColor;
     button.tintColor = UIColor.whiteColor;
     button.layer.cornerRadius = 30;
-    [button setTitle:@"Scan" forState:UIControlStateNormal];
-    [button addAction:[UIAction actionWithHandler:^(UIAction *a) { scan(); }]
-        forControlEvents:UIControlEventTouchUpInside];
+    [button addAction:[UIAction actionWithHandler:^(UIAction *a) {
+        [NSUserDefaults.standardUserDefaults setBool:hiding() forKey:offKey];
+        refreshButton();
+    }] forControlEvents:UIControlEventTouchUpInside];
+    target = [TTGhostTarget new];
+    [button addGestureRecognizer:[[UILongPressGestureRecognizer alloc]
+        initWithTarget:target action:@selector(held:)]];
+    refreshButton();
     [buttonWindow.rootViewController.view addSubview:button];
     buttonWindow.hidden = NO;
 }
 
 __attribute__((constructor)) static void start(void) {
-    NSLog(@"[TTScan] loaded");
-    // wait for TikTok to finish launching
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
-                   dispatch_get_main_queue(), ^{ addButton(); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        installHooks();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{ addButton(); });
+    });
 }
