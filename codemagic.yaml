@@ -1,0 +1,17 @@
+workflows:
+  ttscan:
+    name: Build TTScan dylib
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build
+        script: |
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=14.0 \
+            -dynamiclib -fobjc-arc \
+            -framework Foundation -framework UIKit \
+            -install_name @executable_path/TTScan.dylib \
+            TTScan.m -o TTScan.dylib
+          codesign -f -s - TTScan.dylib
+    artifacts:
+      - TTScan.dylib
